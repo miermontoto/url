@@ -3,6 +3,7 @@ package storage
 import (
 	"database/sql"
 	"errors"
+	"log"
 
 	_ "github.com/lib/pq"
 )
@@ -19,33 +20,24 @@ func NewPostgresStorage(connStr string) (*PostgresStorage, error) {
 		return nil, err
 	}
 
+	// urls.hits is the counter shown in the ui, hit_log keeps every redirect
 	_, err = db.Exec(`
 		CREATE TABLE IF NOT EXISTS urls (
 			hash TEXT PRIMARY KEY,
 			target TEXT NOT NULL,
+			hits INTEGER NOT NULL DEFAULT 0,
 			created TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 			updated TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
 			owner TEXT NOT NULL
-		)
-	`)
-	if err != nil {
-		return nil, err
-	}
-
-	_, err = db.Exec(`
-		CREATE INDEX IF NOT EXISTS target_idx ON urls (target)
-	`)
-	if err != nil {
-		return nil, err
-	}
-
-	_, err = db.Exec(`
-		CREATE TABLE IF NOT EXISTS hits (
-			hash TEXT PRIMARY KEY REFERENCES urls(hash),
-			hits INTEGER DEFAULT 0,
+		);
+		CREATE INDEX IF NOT EXISTS target_idx ON urls (target);
+		CREATE TABLE IF NOT EXISTS hit_log (
+			id BIGSERIAL PRIMARY KEY,
+			hash TEXT NOT NULL REFERENCES urls(hash) ON DELETE CASCADE,
 			ip TEXT NOT NULL,
 			time TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-		)
+		);
+		CREATE INDEX IF NOT EXISTS hit_log_hash_idx ON hit_log (hash);
 	`)
 	if err != nil {
 		return nil, err
@@ -77,11 +69,15 @@ func (s *PostgresStorage) Get(hash string, ip string) (string, error) {
 		return target, nil
 	}
 
-	_, err = s.db.Exec(
-		"INSERT INTO hits (hash, ip) VALUES ($1, '$2') ON CONFLICT (hash) DO UPDATE SET hits = hits + 1",
+	_, err = s.db.Exec(`
+		WITH hit AS (UPDATE urls SET hits = hits + 1 WHERE hash = $1 RETURNING hash)
+		INSERT INTO hit_log (hash, ip) SELECT hash, $2 FROM hit`,
 		hash, ip)
 
-	// errors when updating hit count are not fatal.
+	// errors when updating hit count are not fatal, but must not go unnoticed.
+	if err != nil {
+		log.Printf("hit %s not recorded: %v", hash, err)
+	}
 	return target, nil
 }
 
